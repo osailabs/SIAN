@@ -1,0 +1,99 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+
+\newtheorem{proposition}{Proposition}
+
+\title{\textbf{SIAN: Simple Image Attention Networks for Sub-15\,ms\\Self-Supervised Local Screen Perception}}
+\author{Cameron Emery\\osailabs Research\\\texttt{https://github.com/osailabs/SIAN}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Real-time local computer-use agents face an acute perception bottleneck: modular screen parsers (e.g., OmniParser~v2) require 600--800\,ms per frame on high-end GPUs, while autoregressive Vision-Language Models (VLMs) decode action tokens sequentially over hundreds of milliseconds to seconds and consume scarce VRAM. Standard Vision Transformers (ViTs) spend roughly two-thirds of their non-embedding parameters on dense feed-forward networks (FFNs) that act as parametric world-knowledge memory---capacity largely redundant on low-entropy, spatially compositional desktop user interfaces.
+
+We introduce \textbf{SIAN (Simple Image Attention Network)}, a compact ($2.3\text{M}\text{--}4.3\text{M}$ parameter, $2.29\text{--}4.23\text{\,MB}$ INT8) vision backbone for CPU-native screen perception trained under an EMA-free, stop-gradient-free \textbf{LeJEPA + SIGReg} objective. SIAN combines: (1)~a \emph{Two-Stage Exact Dirty-Tile Topology} pairing a tile-isolated $\sim$92K-param convolutional stem and L2-resident clean-tile cache (147\,KB) with a compact 212-token global attention stack, achieving bit-for-bit exact incremental updates with zero stale-KV drift; (2)~continuous \emph{2D Axial RoPE with scale conditioning} fusing coarse global macro-tiles and native-resolution foveated ROI crops in a single coordinate space; (3)~\emph{FFN-free, output-gated, and Monarch micro-MLP attention blocks} with \emph{Matryoshka layer laddering} ($4\text{L}/8\text{L}/12\text{L}$ runtime exits); and (4)~zero-decode GUI heads for state/blocker classification ($H_1$), latency-hidden action verification ($H_2$), and single-pass GUI-JEPA candidate scoring ($H_3$). On a controlled A0--A3 ablation over strictly held-out unseen UI themes and masked toolbar icons (pure pixels), SIAN outperforms $4\times$ SwiGLU ViT-Tiny controls by $+12\text{--}30$ macro-F1 points on $H_1$, $+30\text{--}67$ F1 points on safety blockers, and $+15\text{--}22$ Top-1 points on icon grounding, while our zero-framework Rust runtime (\texttt{sian-rt}) runs on 4 consumer CPU threads at $5.7\text{\,ms}$ ($L_4$ fast exit) to $29.4\text{--}34.2\text{\,ms}$ ($L_{12}$ 10\%-dirty incremental) with $<4\times 10^{-6}$ FP32 parity against PyTorch.
+\end{abstract}
+
+\section{Introduction}
+Driving a personal computer locally at ``the speed of thought'' demands continuous visual awareness without stealing VRAM from a local reasoning model (e.g., a ternary 27B LLM on an 8--12\,GB GPU) or stalling the user's desktop compositor. Existing GUI vision pipelines either cascade heavy object detectors and captioners (OmniParser~v2, $\approx 600\text{--}800\text{\,ms}$ on RTX~4090/A100) or decode JSON actions autoregressively via multi-billion-parameter VLMs (ShowUI, UI-TARS).
+
+Desktop screens exhibit three structural properties that permit dramatic specialization: (i)~UI semantics are dominated by \emph{spatial geometry} (dimmed backdrops, modal cards, focus borders, toolbar icon arrangements) rather than natural-image texture encyclopedias; (ii)~85--95\% of pixels remain static between consecutive interactions; and (iii)~core control-loop queries (safety blocker detection, post-action verification, and candidate element selection) require zero text generation. We present \textbf{SIAN}, unifying Cactus Compute's Simple Attention Network (SAN) principles~\cite{cactus2026san}, LeJEPA+SIGReg~\cite{balestriero2025lejepa}, GUI-JEPA~\cite{wang2026guijepa}, and exact Stage-A dirty-tile caching into an open-source PyTorch library and standalone Rust CPU runtime.
+
+\section{Architecture}
+
+\subsection{Exact Dirty-Tile Caching Without Stale-KV Drift}
+\begin{proposition}[Stale-KV Drift in Bidirectional Vision Transformers]
+Let frames $I_t, I_{t+1}$ partition into dirty macro-tiles $D$ and pixel-identical clean macro-tiles $C$. In an $L$-layer bidirectional self-attention network, reusing cached keys/values $(K_c^{(l)}, V_c^{(l)})$ for $c \in C$ is mathematically exact only at $l=1$. For $l \ge 2$, clean token representations $x_{c,t+1}^{(1)}$ depend on $D$ via layer-1 attention, so cached $(K_c^{(l)}, V_c^{(l)})$ incur unbounded stale-context error.
+\end{proposition}
+
+SIAN resolves this via a \textbf{Two-Stage Split}:
+\begin{itemize}
+  \item \textbf{Stage A (Tile-Isolated Nonlinear Front-End, $\sim$0.34M params):} A $512 \times 288$ global frame divides into $16 \times 9 = 144$ independent $32\times 32$ macro-tiles matching a 144-bit OS perceptual-hash dirty mask (\texttt{[u64; 3]}). Only dirty tiles execute a shared $\sim$92K-param stride-16 depthwise-separable Conv Stem ($3 \to 48 \to 96\text{\,[res]} \to 160\text{\,[res]} \to 192$, using per-pixel zero-centered \texttt{RMSNorm2d} and \texttt{SiLU}) followed by a quadrant-preserving linear merge ($4\times 192 = 768 \to d=256$). Clean tiles are read bit-for-bit identically from an L2-resident cache ($144 \times 256 \times 4\text{\,B} = 147\text{\,KB}$).
+  \item \textbf{Foveated Native-Resolution ROI Stream:} $0\text{--}2$ native $128\times 128$ crops around cursor/focus/dirty regions share the exact same Conv Stem, yielding $64$ crisp tokens per ROI (effective RF $\approx 28\times 28$ native pixels).
+  \item \textbf{Stage B (Compact Global SIAN Stack, $N=212$ tokens):} Prepends 4 position-invariant register tokens (\texttt{[STATE, DYN, LAYOUT, SCRATCH]})~\cite{darcet2024registers} to the 144 macro-tiles and 64 ROI tokens, cutting quadratic attention FLOPs $\sim 7.4\times$ relative to flat $16\times 16$ patching while running fresh global attention every frame with zero stale-KV drift.
+\end{itemize}
+
+\subsection{Continuous 2D Axial RoPE and Controlled A0--A3 Block Ladder}
+Every visual token carries normalized screen center $(u_i, v_i) \in [0, 1]^2$ and log spatial scale $(\log w_i, \log h_i)$. Attention head dimensions ($d_h=32$) split evenly into horizontal ($u_i$) and vertical ($v_i$) continuous rotary frequencies ($\theta=100, S=32$), while register tokens receive identity rotation. Each Stage-B block applies zero-centered Pre-RMSNorm $\tilde{X} = \text{RMSNorm}_0(X^{(l)})$ and QK-normalized 4:1 GQA ($H_q=8, H_{kv}=2$ at $d=256$), producing $A = \text{Softmax}(QK^\top / \sqrt{d_h})V$. To test how attention's convex-hull linearity affects fine UI icon recognition, we evaluate four block families:
+\begin{align}
+\text{\textbf{A0 (Pure SIAN):}} \quad & X^{(l+1)} = X^{(l)} + \sigma(g^{(l)}) \odot (A W_o) \\
+\text{\textbf{A1 (Gated SIAN):}} \quad & X^{(l+1)} = X^{(l)} + \sigma(g^{(l)}) \odot \big((A \odot \text{SiLU}(\tilde{X} W_g)) W_o\big) \\
+\text{\textbf{A2 (Monarch SIAN):}} \quad & X_{\text{mid}} = X^{(l)} + \sigma(g_1^{(l)}) \odot (A W_o), \;\; X^{(l+1)} = X_{\text{mid}} + \sigma(g_2^{(l)}) \odot M_{\text{up}}(\text{SiLU}(M_{\text{down}} \text{RMSNorm}_0(X_{\text{mid}}))) \\
+\text{\textbf{A3 (ViT-Tiny Control):}} \quad & \text{Standard MHA } (H_{kv}=8) + 4\times \text{SwiGLU FFN } (d_{\text{ff}}=688)
+\end{align}
+where $M = P^\top L P R$ is a Kronecker/Monarch matrix ($b_1=b_2=16$, only $16.4\text{K}$ params/layer, $32\times$ smaller than $4\times$ SwiGLU)~\cite{dao2022monarch}. Matryoshka exit norms at $L \in \{4, 8, 12\}$ enable dynamic depth slicing from a single checkpoint.
+
+\section{Self-Supervised Desktop LeJEPA + SIGReg \& Zero-Decode Heads}
+SIAN trains a single shared encoder $f_\theta$ with no EMA momentum teacher and no stop-gradient asymmetry:
+\begin{equation}
+\mathcal{L}_{\text{pretrain}} = (1 - \lambda)\big(\mathcal{L}_{\text{spatial}} + \beta\,\mathcal{L}_{\text{dyn}}\big) + \lambda\,\mathcal{L}_{\text{SIGReg}}.
+\end{equation}
+\textbf{(1)~UI-Edge-Biased Spatial Prediction ($\mathcal{L}_{\text{spatial}}$):} Sobel edge energy per $32\times 32$ tile biases block masking ($40\text{--}60\%$) toward UI chrome; a discarded 4-layer SAN predictor predicts masked tile latents.
+\textbf{(2)~Dirty-Weighted Residual Dynamics ($\mathcal{L}_{\text{dyn}}$):} A 2-layer SAN predictor $P_\psi$ conditioned on action token $e(a_t)$ with 2D RoPE at $(u_a, v_a)$ predicts $\hat{Z}_{t+1} = Z_t + \Delta_\psi(Z_t, e(a_t))$, weighting dirty tiles $4\times$ higher than clean tiles to prevent identity shortcuts.
+\textbf{(3)~SIGReg ($\mathcal{L}_{\text{SIGReg}}$):} Enforces $\mathcal{N}(0, I_d)$ geometry on both global and spatial embeddings via the 1D Epps--Pulley characteristic-function quadrature across $M$ random unit directions~\cite{balestriero2025lejepa}.
+
+Three zero-decode heads consume SIAN latents in a single pass: $H_1$ (calibrated 10-flag state/safety-blocker + 10-app classifier), $H_2$ (5-class action verifier running $P_\psi$ during the OS settle window to hide latency), and $H_3$ (GUI-JEPA single-pass batched candidate scorer with top-1/margin abstention).
+
+\section{Experiments}
+We evaluate all variants on a single NVIDIA RTX~5070 (12\,GB, \texttt{bf16}) and benchmark native CPU deployment on an Intel Core Ultra~7 265F capped to 4 threads (\texttt{RAYON\_NUM\_THREADS=4}) using \texttt{sian-rt}. Train (768 transitions, 4 themes with continuous jitter) and test (384 transitions, 3 strictly unseen themes, shifted/flipped chrome, animated blinking-cursor/clock distractors) are strictly disjoint. All $H_1$ evaluations use pure pixels (\texttt{dom\_meta=None}), and $H_3$ masks all 10 toolbar icon classes behind the generic ``button'' role.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Controlled A0--A3 ablation on strictly held-out unseen themes (pure pixels, masked icons) and 4-thread native Rust \texttt{sian-rt} CPU latency (p50 ms).}
+\label{tab:main}
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{Params} & \textbf{INT8} & \textbf{Frz $H_1$} & \textbf{FT $H_1$} & \textbf{Safe F1} & \textbf{FNR@.3} & \textbf{$H_2$} & \textbf{$H_3$ (Icon)} & \textbf{Incr10} & \textbf{Fast} \\
+\midrule
+A0 Pure SIAN (12L)    & 2.31M & 2.29\,MB & 25.6\% & 47.8\% & 67.1\% & 19.2\% & 29.4\% & 66.9\% (63.8\%) & 29.4\,ms & \textbf{5.7\,ms} \\
+A0-Deep SIAN (24L)    & 4.29M & 4.23\,MB & 27.4\% & \textbf{52.2\%} & \textbf{68.3\%} & 17.8\% & 36.2\% & \textbf{68.2\% (67.7\%)} & 41.9\,ms & 10.6\,ms \\
+A1 Gated SIAN (12L)   & 3.10M & 3.05\,MB & \textbf{32.4\%} & 46.9\% & 63.5\% & \textbf{15.2\%} & 30.7\% & 57.6\% (67.2\%) & 30.5\,ms & \textbf{5.7\,ms} \\
+A2 Monarch SIAN (12L) & 2.52M & 2.51\,MB & 29.2\% & 49.2\% & 62.3\% & 18.6\% & 28.9\% & 64.1\% (61.7\%) & 34.2\,ms & 7.2\,ms \\
+\midrule
+A3 ViT-Tiny (5L)      & 4.30M & 4.19\,MB & 18.6\% & 35.8\% & 33.2\% & 62.7\% & \textbf{47.1\%} & 55.5\% (61.3\%) & 28.3\,ms & 10.5\,ms \\
+A3 ViT-Tiny (12L)     & 9.84M & 9.56\,MB & 17.3\% & 22.5\% & 1.6\%  & 82.7\% & 43.8\% & 46.4\% (47.2\%) & 48.2\,ms & 10.7\,ms \\
+\midrule
+A1 No-SIGReg ($\lambda{=}0$) & 3.10M & --- & 0.0\% & 0.0\% & 0.0\% & 100.0\% & 50.5\% & 53.4\% (52.8\%) & --- & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Findings:} (1)~Every SIAN variant beats both ViT-Tiny controls decisively on unseen-theme $H_1$ ($+11.1\text{--}29.7$ F1), safety blockers ($+29.1\text{--}66.7$ F1), and icon grounding ($+14.5\text{--}20.5$ Top-1 over ViT-12L), as dense SwiGLU FFNs overfit to training theme textures while FFN-free SIAN relies on theme-invariant 2D RoPE geometry. (2)~Depth reallocation ($A_0 \to A_0$-Deep) improves all metrics. (3)~Removing SIGReg ($\lambda=0$) induces catastrophic variance collapse ($\text{img\_std}=0.006$, $\text{tile\_std}=0.004$, $H_1\text{ F1}=0.0\%$). (4)~Slicing \texttt{a1\_gated} to $L_4$ ($5.71\text{\,ms}$) or \texttt{a0\_deep} to $L_8$ ($10.64\text{\,ms}$, $72.7\%$ Safe F1, $69.4\%$ Icon Top-1) retains $94\text{--}100\%$ full-depth accuracy at $3.9\times\text{--}5.3\times$ lower CPU latency. (5)~On $H_2$ under this 8-epoch budget, ViT-5L ($47.1\%$) outperforms SIAN ($28.9\text{--}36.2\%$), motivating deeper $P_{\text{dyn}}$ capacity and larger real-desktop pretraining in Phase~2. (6)~Across all models, Rust \texttt{sian-rt} matches PyTorch within $2\text{--}4\times 10^{-6}$ max error (FP32) and $0.99993+$ cosine similarity (INT8), with bit-exact ($<10^{-5}$) incremental Stage-A dirty-tile caching.
+
+\begin{thebibliography}{9}
+\bibitem{balestriero2025lejepa} R.~Balestriero and Y.~LeCun. \emph{LeJEPA: Provable and Scalable Self-Supervised Learning Without the Heuristics}. arXiv, Nov 2025.
+\bibitem{cactus2026san} M.~Ndubuaku et al. \emph{A Controlled Study of Attention-Only Transformers (Simple Attention Networks / Needle)}. Cactus Compute, July 2026.
+\bibitem{dao2022monarch} T.~Dao et al. \emph{Monarch: Expressive Structured Matrices for Efficient and Accurate Training}. ICML 2022.
+\bibitem{darcet2024registers} T.~Darcet et al. \emph{Vision Transformers Need Registers}. ICLR 2024.
+\bibitem{wang2026guijepa} Wang et al. \emph{GUI-JEPA: Candidate-Conditioned JEPA Latents as a Fast Action Policy for Mobile GUI Agents}. arXiv, Oct 2026.
+\end{thebibliography}
+
+\end{document}

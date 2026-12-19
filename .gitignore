@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Rust
+/runtime/sian-rt/target/
+
+# Artifacts / checkpoints / runs
+runs/
+checkpoints/
+*.pt
+*.pth
+*.sian
+*.onnx
+!tests/fixtures/*.sian
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
