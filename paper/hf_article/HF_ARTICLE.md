@@ -31,7 +31,7 @@ Inspired by **Cactus Compute's Simple Attention Networks (SAN / Needle 3)**, **B
 
 ## Architecture: Exact Dirty-Tile Caching Without Stale-KV Drift
 
-![SIAN Architecture](assets/fig1_architecture.png)
+![SIAN Architecture](https://huggingface.co/OSAILABS/SIAN/resolve/main/assets/fig1_architecture.png)
 
 ### The Bidirectional Caching Trap
 
@@ -95,7 +95,7 @@ To prevent memorization shortcuts:
 - **Pure pixels (`dom_meta = None`):** `H1` receives zero accessibility hints.
 - **Masked icon roles:** In `H3`, all 10 toolbar icon types (`gear`, `trash`, `search`, `play`, `save`, `close`, `plus`, `folder`, `lock`, `refresh`) report only generic `"button"`—forcing models to recognize `12×12` icons directly from visual embeddings.
 
-![SIAN A0-A3 Pareto Frontier](assets/fig2_pareto_frontier.png)
+![SIAN A0-A3 Pareto Frontier](https://huggingface.co/OSAILABS/SIAN/resolve/main/assets/fig2_pareto_frontier.png)
 
 | Model Variant | Params | INT8 `.sian` | Frozen `H1` F1 | FT `H1` F1 | Safety F1 (`FNR@0.3`) | Unseen `App` Acc | `H2` Verify | `H3` Top-1 (`Icons`) | CPU Incr 10% (`4T`) | CPU Fast Exit (`4T`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -109,7 +109,7 @@ To prevent memorization shortcuts:
 
 ### 1. Why FFN-Free SIAN Beat `ViT-Tiny` So Strongly on Unseen Themes
 
-![Safety Blocker Detection and SIGReg Anti-Collapse Proof](assets/fig3_safety_and_sigreg.png)
+![Safety Blocker Detection and SIGReg Anti-Collapse Proof](https://huggingface.co/OSAILABS/SIAN/resolve/main/assets/fig3_safety_and_sigreg.png)
 
 Every SIAN variant beat both `ViT-Tiny` controls across unseen-theme state classification (`+11–30` F1), safety blockers (`+29–67` F1; `FNR@0.3` dropped from `62.7%–82.7%` down to **`15.2%–19.2%`**), and masked-icon grounding (`+15–21` pts over `ViT-12L`).
 
@@ -121,7 +121,7 @@ Setting `sigreg_lambda = 0.0` on `A1 Gated` drove $\mathcal{L}_{\text{spatial}} 
 
 ### 3. Masked-Icon Grounding & `5.7 ms` Matryoshka Runtime Exits
 
-![Masked Icon Grounding and Matryoshka Depth Slicing](assets/fig4_grounding_and_ladder.png)
+![Masked Icon Grounding and Matryoshka Depth Slicing](https://huggingface.co/OSAILABS/SIAN/resolve/main/assets/fig4_grounding_and_ladder.png)
 
 - **Depth reallocation works in vision too (`A0 → A0-Deep`):** Doubling pure attention depth (`12L → 24L`, `4.23 MB` INT8) improved every single downstream metric (`H1`: `47.8% → 52.2%`, `App`: `41.7% → 48.7%`, `H2`: `29.4% → 36.2%`, `Icons`: `63.8% → 67.7%`).
 - **One checkpoint, multiple speed tiers:** Slicing **`a1_gated` to `L4` (`5.71 ms` on 4 CPU threads)** or **`a0_deep` to `L8` (`10.64 ms`, `72.7%` Safety F1, `69.4%` Icon Top-1)** retains `94–100%` of full-depth accuracy at **`3.9×–5.3×` lower latency**—enabling a `~175 Hz` continuous CPU safety watchdog using `0 MB` of GPU VRAM.
